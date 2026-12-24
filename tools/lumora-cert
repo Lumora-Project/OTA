@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 The Lumora Project
+# SPDX-License-Identifier: Apache-2.0
+"""Lumora maintainer certification, for the Lumora owner only.
+
+  lumora-cert init                      create the certification key (encrypted)
+  lumora-cert fingerprint CERT.pem      SHA-256 of a platform certificate
+  lumora-cert issue ...                 write and sign maintainers/<name>.json
+  lumora-cert revoke NUMBER             add a maintainer number to revoked.json
+  lumora-cert verify                    check every signed file in the OTA repo
+
+The private key is created with AES-256 encryption and a passphrase; openssl
+asks for the passphrase each time something is signed. It never leaves the
+owner's machine: do not copy it to a build server, CI or this repository.
+
+Signatures are ECDSA P-256 over SHA-256 of the file bytes, the format Settings
+(CertificateVerifier) checks. Run from the root of the OTA repository, or pass
+--ota.
+"""
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+KEY_DIR = pathlib.Path(os.environ.get("LUMORA_KEY_DIR", pathlib.Path.home() / ".lumora-kunci"))
+PRIVATE = KEY_DIR / "lumora-cert.key.pem"
+PUBLIC = KEY_DIR / "lumora-cert.pub.pem"
+
+NAME = re.compile(r"[A-Za-z0-9_.-]{2,40}")
+CODENAME = re.compile(r"[a-z0-9_]{2,32}")
+NUMBER = re.compile(r"LMR-[0-9]{4,}")
+MODEL = re.compile(r"[^\W_](?:[\w ()+./-]{0,58}[\w)+])?")
+
+# SHA-256 of the AOSP test-key certificates (build/make/target/product/security).
+# Their private keys are public, so a build signed with them proves nothing.
+TEST_KEYS = {
+    "c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8": "AOSP platform",
+    "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc": "AOSP testkey",
+    "28bbfe4a7b97e74681dc55c2fbb6ccb8d6c74963733f6af6ae74d8c3a6e879fd": "AOSP shared",
+    "465983f7791f2abeb43ea2cbdc7f21a8260b72bc08a55c839fc1a43bc741a81e": "AOSP media",
+    "e1dbadce60dc080d15b58a014b0dcf9400e24de23fa00b287a5a982bfebda2ee": "AOSP networkstack",
+    "abf21f9e2af1d881cc673fddcefa6ed9c269a437bd64b279cf45844cfd589126": "AOSP sdk_sandbox",
+    "a6ccc500ff0e7421200eb66a7fe174ef1b00e52ca91727070cbedf061ff76c35": "AOSP bluetooth",
+    "fae9122a8721d6e2a196d2224dffcf773c9127e2bb956cbddb40b009192ffdfd": "AOSP nfc",
+}
+
+
+def die(msg):
+    sys.exit(f"lumora-cert: {msg}")
+
+
+def openssl(*args, **kw):
+    return subprocess.run(["openssl", *args], check=True, **kw)
+
+
+def passin(o):
+    # Default: openssl prompts on the terminal. --passin is for scripted tests only.
+    return ["-passin", o.passin] if o.passin else []
+
+
+def cert_sha256(path):
+    text = pathlib.Path(path).read_text(errors="replace")
+    if "PRIVATE KEY" in text:
+        die(f"{path} contains a PRIVATE KEY. Only the certificate (platform.x509.pem) is ever sent.")
+    der = subprocess.run(["openssl", "x509", "-in", str(path), "-outform", "DER"],
+                         check=True, capture_output=True).stdout
+    return hashlib.sha256(der).hexdigest()
+
+
+def sign(o, path):
+    if not PRIVATE.is_file():
+        die(f"no key at {PRIVATE}; run 'lumora-cert init' first")
+    openssl("dgst", "-sha256", "-sign", str(PRIVATE), *passin(o), "-out", f"{path}.sig", str(path))
+    if not verify_file(path, public_key(o)):
+        die(f"signature check failed for {path}")
+
+
+def verify_file(path, public):
+    sig = pathlib.Path(f"{path}.sig")
+    if not sig.is_file():
+        return False
+    r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(public), "-signature", str(sig), str(path)],
+                       capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def ota_dir(o):
+    d = pathlib.Path(o.ota).resolve()
+    if not (d / "maintainers").is_dir():
+        die(f"{d} is not the OTA repository (no maintainers/)")
+    return d
+
+
+def public_key(o):
+    p = ota_dir(o) / "keys" / "lumora_cert_public.pem"
+    if not p.is_file():
+        die(f"{p} is missing; copy {PUBLIC} there after 'lumora-cert init'")
+    return p
+
+
+def write_signed(o, path, data):
+    """Sign a staged copy first, so a failed signature never leaves a changed file behind."""
+    tmp = path.with_name(f".{path.name}.new")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        sign(o, tmp)
+    except (SystemExit, subprocess.CalledProcessError):
+        tmp.unlink(missing_ok=True)
+        pathlib.Path(f"{tmp}.sig").unlink(missing_ok=True)
+        die(f"signing failed, {path.name} is unchanged (wrong passphrase?)")
+    os.replace(f"{tmp}.sig", f"{path}.sig")
+    os.replace(tmp, path)
+
+
+def cmd_init(o):
+    if PRIVATE.exists():
+        die(f"{PRIVATE} already exists. A new key makes every certified build invalid until "
+            "Settings ships the new public key; remove the old one by hand if that is intended.")
+    KEY_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(KEY_DIR, 0o700)
+    old = os.umask(0o077)
+    try:
+        print("Choose a strong passphrase. Without it the key cannot be used; losing it means a new key.")
+        openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-aes-256-cbc", *(["-pass", o.passin] if o.passin else []), "-out", str(PRIVATE))
+        openssl("pkey", "-in", str(PRIVATE), *passin(o), "-pubout", "-out", str(PUBLIC))
+    finally:
+        os.umask(old)
+    print(f"private key (encrypted, keep an offline backup): {PRIVATE}")
+    print(f"public key: {PUBLIC}")
+    print("Commit the public key as:")
+    print("  OTA/keys/lumora_cert_public.pem")
+    print("  packages/apps/Settings/res/raw/lumora_cert_public.pem")
+
+
+def cmd_fingerprint(o):
+    for c in o.cert:
+        sha = cert_sha256(c)
+        note = f"  <- {TEST_KEYS[sha]} TEST KEY, cannot be certified" if sha in TEST_KEYS else ""
+        print(f"{sha}  {c}{note}")
+
+
+def cmd_issue(o):
+    d = ota_dir(o)
+    if not NAME.fullmatch(o.maintainer):
+        die("maintainer: 2-40 characters, letters, digits, . _ - (it is also the file name "
+            "and the LUMORA_MAINTAINER value)")
+    if not NUMBER.fullmatch(o.number):
+        die("number: LMR-0001 style")
+    devices = []
+    for spec in o.device:
+        codename, sep, model = spec.partition("=")
+        if not sep or not CODENAME.fullmatch(codename) or not MODEL.fullmatch(model.strip()):
+            die(f"--device {spec!r}: use codename=Model, e.g. lavender='Redmi Note 7'")
+        devices.append({"codename": codename, "model": model.strip()})
+    shas = []
+    for c in o.platform_cert:
+        sha = cert_sha256(c)
+        if sha in TEST_KEYS:
+            die(f"{c} is the {TEST_KEYS[sha]} test key; its private key is public")
+        shas.append(sha)
+    path = d / "maintainers" / f"{o.maintainer}.json"
+    for other in (d / "maintainers").glob("*.json"):
+        if other != path and json.loads(other.read_text()).get("number") == o.number:
+            die(f"{o.number} already belongs to {other.name}")
+    write_signed(o, path, {
+        "v": 2,
+        "number": o.number,
+        "maintainer": o.maintainer,
+        "devices": devices,
+        "platform_cert_sha256": shas,
+        "active": not o.inactive,
+        "issued": datetime.date.today().isoformat(),
+        **({"application": o.application} if o.application else {}),
+    })
+    print(f"signed {path.relative_to(d)} ({o.number}, {'inactive' if o.inactive else 'active'})")
+
+
+def cmd_revoke(o):
+    d = ota_dir(o)
+    if not NUMBER.fullmatch(o.number):
+        die("number: LMR-0001 style")
+    path = d / "revoked.json"
+    data = json.loads(path.read_text()) if path.is_file() else {"v": 1, "revoked": []}
+    if o.number not in data["revoked"]:
+        data["revoked"].append(o.number)
+    data["updated"] = datetime.date.today().isoformat()
+    write_signed(o, path, data)
+    print(f"{o.number} revoked; signed revoked.json")
+
+
+def cmd_verify(o):
+    d = ota_dir(o)
+    pub = public_key(o)
+    bad = 0
+    files = sorted((d / "maintainers").glob("*.json"))
+    if (d / "revoked.json").is_file():
+        files.append(d / "revoked.json")
+    for f in files:
+        ok = verify_file(f, pub)
+        problems = []
+        if ok and f.parent.name == "maintainers":
+            r = json.loads(f.read_text())
+            if r.get("v") != 2:
+                problems.append("v is not 2")
+            if r.get("maintainer") + ".json" != f.name:
+                problems.append("maintainer name differs from the file name")
+            if any(s in TEST_KEYS for s in r.get("platform_cert_sha256", [])):
+                problems.append("lists a test key")
+        if not ok or problems:
+            bad += 1
+        status = "ok" if ok and not problems else "BAD"
+        print(f"{status:4} {f.relative_to(d)}" + (f"  ({', '.join(problems)})" if problems else "")
+              + ("" if ok else "  (signature missing or invalid)"))
+    if bad:
+        die(f"{bad} file(s) failed")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--ota", default=".", help="OTA repository (default: current directory)")
+    p.add_argument("--passin", help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("init").set_defaults(fn=cmd_init)
+    f = sub.add_parser("fingerprint")
+    f.add_argument("cert", nargs="+")
+    f.set_defaults(fn=cmd_fingerprint)
+    i = sub.add_parser("issue", help="write and sign maintainers/<name>.json")
+    i.add_argument("--maintainer", required=True)
+    i.add_argument("--number", required=True, help="e.g. LMR-0001, kept for the maintainer's lifetime")
+    i.add_argument("--device", action="append", required=True, help="codename=Model, repeat per device")
+    i.add_argument("--platform-cert", action="append", required=True,
+                   help="the maintainer's platform.x509.pem; repeat while rotating keys")
+    i.add_argument("--inactive", action="store_true", help="keep the record but stop certifying")
+    i.add_argument("--application", help="where the maintainer applied, e.g. Lumora-Project/apply_maintainer#12")
+    i.set_defaults(fn=cmd_issue)
+    r = sub.add_parser("revoke")
+    r.add_argument("number")
+    r.set_defaults(fn=cmd_revoke)
+    sub.add_parser("verify").set_defaults(fn=cmd_verify)
+    o = p.parse_args()
+    o.fn(o)
+
+
+if __name__ == "__main__":
+    main()
