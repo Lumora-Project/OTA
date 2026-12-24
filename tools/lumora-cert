@@ -59,6 +59,15 @@ def openssl(*args, **kw):
     return subprocess.run(["openssl", *args], check=True, **kw)
 
 
+def require_openssl():
+    import shutil
+    if shutil.which("openssl") is None:
+        die("the openssl command is missing. Install it first:\n"
+            "  Termux:         pkg install openssl-tool\n"
+            "  Debian/Ubuntu:  sudo apt install openssl\n"
+            "  macOS:          brew install openssl")
+
+
 def passin(o):
     # Default: openssl prompts on the terminal. --passin is for scripted tests only.
     return ["-passin", o.passin] if o.passin else []
@@ -245,6 +254,7 @@ def main():
     r.set_defaults(fn=cmd_revoke)
     sub.add_parser("verify").set_defaults(fn=cmd_verify)
     o = p.parse_args()
+    require_openssl()
     o.fn(o)
 
 
