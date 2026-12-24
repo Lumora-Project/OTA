@@ -1,0 +1,21 @@
+{
+  "v": 2,
+  "number": "LMR-0001",
+  "maintainer": "FebriCahyaa",
+  "devices": [
+    {
+      "codename": "lavender",
+      "model": "Redmi Note 7"
+    },
+    {
+      "codename": "garnet",
+      "model": "Redmi Note 13 Pro 5G / POCO X6 5G"
+    }
+  ],
+  "platform_cert_sha256": [
+    "335b560f6f93646b66d7c888900496131f1fcc4da89e2a7ea66c6df94e23a7c6"
+  ],
+  "active": true,
+  "issued": "2026-12-25",
+  "application": "Lumora owner"
+}
